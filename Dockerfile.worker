@@ -38,7 +38,8 @@ RUN julia --project=/app -e " \
     pkgs = Symbol[$(PACKAGES)]; \
     create_sysimage(pkgs, \
         sysimage_path=\"/app/burst.so\", \
-        precompile_execution_file=\"/app/precompile.jl\") \
+        precompile_execution_file=\"/app/precompile.jl\", \
+        cpu_target=PackageCompiler.default_app_cpu_target()) \
     "
 
 # Copy the self-contained worker entrypoint

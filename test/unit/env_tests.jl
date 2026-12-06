@@ -86,6 +86,16 @@
         @test Meta.parse("begin\n" * Fatou._generate_sysimage_jl(["JSON3", "AWS"]) * "\nend") isa Expr
     end
 
+    @testset "sysimage targets the arch's generic CPUs, not the build host's" begin
+        # PackageCompiler's default cpu_target is "native": the build host's
+        # CPU, which a Fargate task's CPU may not match.
+        script = Fatou._generate_sysimage_jl(["AWS"])
+        call = only(filter(ex -> Meta.isexpr(ex, :call) && ex.args[1] == :create_sysimage,
+                           Meta.parse("begin\n" * script * "\nend").args))
+        kw = Dict(a.args[1] => a.args[2] for a in call.args[2].args)
+        @test kw[:cpu_target] == :(PackageCompiler.default_app_cpu_target())
+    end
+
     @testset "no Manifest.toml: BurstSetupError" begin
         project = sample_project(manifest=false)
         @test_throws BurstSetupError Fatou._write_build_context(mktempdir(), project)

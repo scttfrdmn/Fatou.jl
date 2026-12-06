@@ -69,13 +69,20 @@ function _generate_precompile_jl(packages::Vector{String}) :: String
     join(["using $p" for p in packages], "\n") * "\n"
 end
 
+# The sysimage is compiled on the build host but runs on whatever CPU Fargate
+# gives the task, so it targets the architecture's generic CPU set (as
+# PackageCompiler does for apps) instead of PackageCompiler's default,
+# `native`. A native image fails to load on a CPU that lacks one of the build
+# host's features ("Unable to find compatible target in system image"). The
+# script runs in the image, so `Sys.ARCH` there is the image's architecture.
 function _generate_sysimage_jl(packages::Vector{String}) :: String
     pkgs = join([":" * p for p in packages], ", ")
     """
 using PackageCompiler
 create_sysimage(Symbol[$(pkgs)];
     sysimage_path="/app/burst.so",
-    precompile_execution_file="/app/precompile.jl")
+    precompile_execution_file="/app/precompile.jl",
+    cpu_target=PackageCompiler.default_app_cpu_target())
 """
 end
 
