@@ -56,6 +56,37 @@
         @test length(calls(mock, "ecs", "RunTask")) == 3
     end
 
+    @testset "run! prints the contract's lines in order; 10 items on 6 workers is 6 chunks" begin
+        mock = MockAWS(on_run_task=simulated_worker())
+        session = Session(cfg=mock_session_config(), workers=6, cpu=1, memory_gb=2,
+                          aws_config=mock_config(mock))
+        path = tempname()
+        results = open(path, "w") do io
+            redirect_stderr(() -> run!(session, collect(1:10), x -> x + 1, "img:tag"), io)
+        end
+        lines = readlines(path)
+        rm(path; force=true)
+        @test results == collect(2:11)
+        @test length(calls(mock, "ecs", "RunTask")) == 6
+        # 6 × (1 vCPU × 0.04048 + 2 GB × 0.004445) = 0.29622 $/hour
+        expected = [
+            r"^🚀 Starting burst cluster with 6 workers$",
+            r"^💰 Estimated cost: ~\$0\.30/hour$",
+            r"^📊 Processing 10 items with 6 workers$",
+            r"^📦 Created 6 chunks \(avg 1 items per chunk\)$",
+            r"^🚀 Submitting tasks\.\.\.$",
+            r"^✓ Submitted 6 tasks$",
+            r"^⏳ Progress: 6/6 tasks \(\d+\.\ds elapsed\)$",
+            r"^$",
+            r"^✓ Completed in \d+\.\ds$",
+            r"^💰 Actual cost: \$\d+\.\d\d$",
+        ]
+        @test length(lines) == length(expected)
+        for (line, re) in zip(lines, expected)
+            @test occursin(re, line)
+        end
+    end
+
     @testset "results are downloaded before the task files are deleted" begin
         results, mock = run_mocked(collect(1:4), x -> x + 1; workers=2)
         @test results == [2, 3, 4, 5]

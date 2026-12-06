@@ -56,8 +56,49 @@
         output = read(tmpfile, String)
         rm(tmpfile, force=true)
         @test occursin("5",      output)
-        @test occursin("1.2345", output)
-        @test occursin("0.1",    output)
+        @test occursin("1.23",   output)
+        @test occursin("0.10",   output)
+    end
+
+    # ARCHITECTURE.md "Cost Reporting Format" ("implement exactly"), with
+    # aji's number formats (burst-core internal/cost/cost.go).
+    function stderr_lines(f)
+        path = tempname()
+        open(path, "w") do io
+            redirect_stderr(f, io)
+        end
+        lines = readlines(path)
+        rm(path; force=true)
+        lines
+    end
+
+    @testset "console lines match the contract and aji, character for character" begin
+        @test stderr_lines(() -> print_start(1)) == ["🚀 Starting burst cluster with 1 workers"]
+        @test stderr_lines(() -> print_start(50)) == ["🚀 Starting burst cluster with 50 workers"]
+        @test stderr_lines(() -> print_cost_estimate(2.8)) == ["💰 Estimated cost: ~\$2.80/hour"]
+        @test stderr_lines(() -> print_cost_estimate(0.14811)) == ["💰 Estimated cost: ~\$0.15/hour"]
+        @test stderr_lines(() -> Fatou.print_processing(1, 1)) == ["📊 Processing 1 items with 1 workers"]
+        @test stderr_lines(() -> Fatou.print_chunks(4, 2)) == ["📦 Created 4 chunks (avg 2 items per chunk)"]
+        @test stderr_lines(() -> Fatou.print_submitting()) == ["🚀 Submitting tasks..."]
+        @test stderr_lines(() -> Fatou.print_submitted(1)) == ["✓ Submitted 1 tasks"]
+        @test stderr_lines(() -> Fatou.print_progress(42, 100, Fatou.format_duration(15.31))) ==
+              ["⏳ Progress: 42/100 tasks (15.3s elapsed)"]
+        @test stderr_lines(() -> Fatou.print_completed(Fatou.format_duration(124.5))) ==
+              ["", "✓ Completed in 2m 4.5s"]
+        @test stderr_lines(() -> print_actual_cost(1.234)) == ["💰 Actual cost: \$1.23"]
+        @test stderr_lines(() -> print_actual_cost(0.0)) == ["💰 Actual cost: \$0.00"]
+        @test stderr_lines(() -> Fatou.print_cost_alert(5.0)) ==
+              ["⚠ Estimated cost exceeds alert threshold of \$5.00"]
+        @test stderr_lines(() -> Fatou.print_quota_warning(100, 200, 16, 32)) == [
+            "⚠ Requested 100 workers (200 vCPUs) but quota allows 16 workers (32 vCPUs)",
+            "⚠ Using 16 workers instead. Request quota increase: https://console.aws.amazon.com/servicequotas/"]
+    end
+
+    @testset "format_duration: aji's formatDuration" begin
+        @test Fatou.format_duration(0) == "0.0s"
+        @test Fatou.format_duration(59.94) == "59.9s"
+        @test Fatou.format_duration(60) == "1m 0.0s"
+        @test Fatou.format_duration(3725.25) == "62m 5.2s"
     end
 
 end

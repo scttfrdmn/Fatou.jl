@@ -43,6 +43,18 @@
         @test vcat(chunks...) == [1, 2, 3, 4, 5]
     end
 
+    @testset "chunk_items: min(workers, n) chunks, last absorbs the remainder (aji)" begin
+        # ARCHITECTURE.md: chunk_count == workers_actual. aji's chunkItems:
+        # n ÷ k items per chunk, the remainder in the last.
+        @test length.(chunk_items(collect(1:10), 4)) == [2, 2, 2, 4]
+        @test length.(chunk_items(collect(1:10), 6)) == [1, 1, 1, 1, 1, 5]
+        @test length.(chunk_items(collect(1:5), 2)) == [2, 3]
+        @test length.(chunk_items(collect(1:3), 7)) == [1, 1, 1]
+        @test vcat(chunk_items(collect(1:10), 6)...) == collect(1:10)
+        @test isempty(chunk_items([1, 2], 0))
+        @test vcat(chunk_items(collect(11:20)[2:end], 3)...) == collect(12:20)
+    end
+
     @testset "chunk_items fewer items than workers" begin
         chunks = chunk_items([1, 2], 5)
         @test length(chunks) == 2
