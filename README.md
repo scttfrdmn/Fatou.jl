@@ -104,6 +104,13 @@ Or set `BURST_CONFIG_PATH` to point to a JSON config file:
 }
 ```
 
+`default_workers`, `default_cpu`, `default_memory_gb`, `backend`, `spot`,
+`max_cost_per_job` and `cost_alert_threshold` are the defaults for `cloud_pmap`'s
+`workers`, `cpu`, `memory`, `backend`, `spot`, `max_cost` and `cost_alert`. A keyword
+you pass overrides them. `0` for `max_cost_per_job` or `cost_alert_threshold` means
+no limit. With `spot` (or `spot=true`) tasks run on the cluster's `FARGATE_SPOT`
+capacity provider and can be interrupted. An interrupted task fails its chunk.
+
 ## Detached Sessions
 
 For long-running jobs that outlive your Julia process:
@@ -123,8 +130,8 @@ cleanup!(ds)  # stop its ECS tasks, deregister its task definition, delete every
 ## Session Lifecycle
 
 ```
-1. Cost estimate check (before any AWS calls)
-2. Quota check (reduce workers if Fargate vCPU limit would be exceeded)
+1. Resource and cost estimate checks (before the image check or any AWS call; empty input returns [])
+2. Quota check (reduce workers if Fargate vCPU limit would be exceeded; BurstQuotaError if it fits none)
 3. Write manifest.json to S3 (status "initializing")
 4. Upload serialized task files to S3
 5. Register a task definition and launch ECS Fargate tasks (one per chunk, startedBy = session ID);

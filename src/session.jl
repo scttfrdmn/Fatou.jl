@@ -129,15 +129,8 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
     isempty(items) && return []
 
     cfg = session.cfg
-
-    # Cost limit check BEFORE any AWS calls
+    _preflight(session)   # resource and cost checks, before any AWS call
     rate = estimate_cost_per_hour(session.cpu, session.memory_gb, session.workers)
-    if session.max_cost !== nothing
-        est = estimate_cost(session.cpu, session.memory_gb, session.workers, 1.0)
-        if est > session.max_cost
-            throw(BurstCostLimitError(session.max_cost, est, []))
-        end
-    end
 
     aws_config = _aws_config(session)
 
@@ -146,6 +139,10 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
     # Quota check
     if cfg.fargate_quota_vcpu > 0
         max_workers = floor(Int, cfg.fargate_quota_vcpu / session.cpu)
+        # A quota that fits fewer workers warns and uses that many; one that
+        # fits none is an error, as in aji.
+        max_workers < 1 && throw(BurstQuotaError(actual_workers, 0, "fargate_quota_vcpu",
+                                                 cfg.fargate_quota_vcpu))
         if max_workers < actual_workers
             print_quota_warning(actual_workers, actual_workers * session.cpu,
                                 max_workers, max_workers * session.cpu)
@@ -246,6 +243,26 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
         workers_active = 0, cost_actual = actual_cost)
 
     _assemble(outcomes, length.(chunks); on_error=on_error)
+end
+
+"""
+    _preflight(session)
+
+The checks that need no AWS call: `workers`, `cpu` and `memory_gb` are at
+least 1 (`ArgumentError`), and the hourly cost estimate is within `max_cost`
+(`BurstCostLimitError`). `cloud_pmap` runs them before building the worker
+image; `run!` runs them again.
+"""
+function _preflight(session::Session) :: Nothing
+    for (name, value) in (("workers", session.workers), ("cpu", session.cpu),
+                          ("memory_gb", session.memory_gb))
+        value >= 1 || throw(ArgumentError("$(name) must be at least 1, got $(value)"))
+    end
+    if session.max_cost !== nothing
+        est = estimate_cost(session.cpu, session.memory_gb, session.workers, 1.0)
+        est > session.max_cost && throw(BurstCostLimitError(session.max_cost, est, []))
+    end
+    nothing
 end
 
 _utc_timestamp() = Dates.format(now(UTC), "yyyy-mm-ddTHH:MM:SSZ")
@@ -483,10 +500,18 @@ function _launch_workers!(session::Session, aws_config, session_id::String,
             )
             params = Dict{String,Any}(
                 "cluster" => cfg.ecs_cluster,
-                "launchType" => uppercase(session.backend),
                 "overrides" => overrides,
                 "startedBy" => session_id,
             )
+            if session.spot && session.backend == "fargate"
+                # As aji does: Spot capacity through the cluster's FARGATE_SPOT
+                # capacity provider (burst-core setup associates it). RunTask
+                # takes a strategy or a launch type, not both.
+                params["capacityProviderStrategy"] =
+                    [Dict("capacityProvider" => "FARGATE_SPOT", "weight" => 1)]
+            else
+                params["launchType"] = uppercase(session.backend)
+            end
             if session.backend == "fargate"
                 params["networkConfiguration"] = Dict(
                     "awsvpcConfiguration" => Dict(

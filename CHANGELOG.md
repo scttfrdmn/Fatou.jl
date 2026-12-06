@@ -17,6 +17,9 @@ All notable changes to Fatou.jl are documented here.
 - Sessions don't leak ECS resources: the task definition is deregistered when a run ends, and if launching fails partway, or polling fails other than by timeout (including an interrupt), the tasks already started are stopped and the task definition deregistered. Tasks are started with `startedBy` = session ID (#33).
 - `cleanup!(ds)` works (it threw a `MethodError` reading the S3 listing). It deletes every object under the session's prefix, including the manifest, following continuation tokens, stops the session's running tasks (`ListTasks` by `startedBy`) and deregisters its task definitions (#34).
 - The session manifest is kept up to date: `initializing` when written, `running` after launch, then `complete`, `partial` or `failed` with `tasks_complete`, `tasks_failed`, `workers_active`, `elapsed_seconds`, `cost_actual`, `env_hash` and `updated_at`, so `status(ds)` reports the session's state (#35).
+- The checks that need no AWS call run first. `cloud_pmap` on empty input returns `[]` without reading the config or calling AWS. `max_cost`, and `workers`, `cpu` or `memory` below 1 (now an `ArgumentError`), are checked before the worker image is looked up or built. A vCPU quota too small for one worker raises `BurstQuotaError` instead of `InexactError` (#36).
+- The defaults in `~/.burst/config.json` apply: `cloud_pmap`'s `workers`, `cpu`, `memory`, `backend`, `spot`, `max_cost` and `cost_alert` default to `default_workers`, `default_cpu`, `default_memory_gb`, `backend`, `spot`, `max_cost_per_job` and `cost_alert_threshold` (0 = no limit). A keyword you pass overrides them. `max_cost` and `cost_alert` accept any real number (#37).
+- `spot=true` runs tasks on Fargate Spot: `RunTask` gets the `FARGATE_SPOT` capacity provider strategy instead of `launchType`, as aji does (#38).
 
 ### Changed
 

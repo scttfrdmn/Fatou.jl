@@ -386,4 +386,131 @@
         @test s3_keys(mock, bucket) == ["sessions/other/manifest.json"]
     end
 
+    # ── Pre-flight checks, config defaults, Spot ──────────────────────────────
+
+    # cloud_pmap with a config file holding `extra` and an image already in
+    # ECR. Returns (result or exception, mock, stderr text).
+    function cloud_pmap_with_config(f, items; extra=Dict(), mock=nothing, kwargs...)
+        dir = mktempdir()
+        path = joinpath(dir, "config.json")
+        cfg = mock_session_config()
+        write(path, JSON3.write(merge(Dict(
+            "region" => cfg.region, "s3_bucket" => cfg.s3_bucket, "ecs_cluster" => cfg.ecs_cluster,
+            "ecr_base_uri" => cfg.ecr_base_uri, "execution_role_arn" => cfg.execution_role_arn,
+            "task_role_arn" => cfg.task_role_arn), extra)))
+        _, env_hash = Fatou.capture_environment()
+        mock = something(mock, MockAWS(images=["burst-workers-julia:$(env_hash)-amd64"],
+                                       on_run_task=simulated_worker()))
+        errlog = joinpath(dir, "stderr.txt")
+        result = withenv("BURST_CONFIG_PATH" => path) do
+            open(errlog, "w") do io
+                redirect_stderr(io) do
+                    try
+                        cloud_pmap(f, items; aws_config=mock_config(mock), kwargs...)
+                    catch e
+                        e
+                    end
+                end
+            end
+        end
+        text = read(errlog, String)
+        rm(dir; recursive=true, force=true)
+        result, mock, text
+    end
+
+    @testset "empty input: [] without reading the config or calling AWS" begin
+        mock = MockAWS()
+        result = withenv("BURST_CONFIG_PATH" => joinpath(mktempdir(), "missing.json")) do
+            cloud_pmap(identity, []; aws_config=mock_config(mock))
+        end
+        @test result == [] && isempty(mock.calls)
+        @test cloud_pmap(identity, 1:0; aws_config=mock_config(mock)) == []
+        @test isempty(mock.calls)
+    end
+
+    @testset "max_cost rejection comes before the image check or any AWS call" begin
+        mock = MockAWS()   # no image: reaching ensure_image would call ECR
+        err, mock, _ = cloud_pmap_with_config(identity, 1:4; mock=mock, max_cost=0.0001)
+        @test err isa BurstCostLimitError
+        @test isempty(mock.calls)
+    end
+
+    @testset "workers, cpu or memory below 1: ArgumentError before any AWS call" begin
+        for kw in ((workers=0,), (cpu=0,), (memory="0GB",))
+            mock = MockAWS()
+            err, mock, _ = cloud_pmap_with_config(identity, 1:4; mock=mock, kw...)
+            @test err isa ArgumentError
+            @test isempty(mock.calls)
+        end
+    end
+
+    @testset "a vCPU quota that fits no worker: BurstQuotaError, no AWS call" begin
+        mock = MockAWS(on_run_task=simulated_worker())
+        cfg = Config(mock_session_config(); fargate_quota_vcpu=1.0)
+        session = Session(cfg=cfg, workers=3, cpu=2, aws_config=mock_config(mock))
+        err = try
+            quietly(() -> run!(session, [1, 2, 3], identity, "img:tag"))
+        catch e
+            e
+        end
+        @test err isa BurstQuotaError
+        @test (err.requested_workers, err.actual_workers, err.quota_name, err.quota_value) ==
+              (3, 0, "fargate_quota_vcpu", 1.0)
+        @test isempty(mock.calls)
+        # A quota that fits fewer workers still warns and uses that many.
+        cfg = Config(mock_session_config(); fargate_quota_vcpu=4.0)
+        session = Session(cfg=cfg, workers=3, cpu=2, aws_config=mock_config(mock))
+        @test quietly(() -> run!(session, [1, 2, 3], identity, "img:tag")) == [1, 2, 3]
+        @test length(calls(mock, "ecs", "RunTask")) == 2
+    end
+
+    @testset "config defaults reach the session; keywords override them" begin
+        extra = Dict("default_workers" => 2, "default_cpu" => 2, "default_memory_gb" => 4,
+                     "spot" => true, "cost_alert_threshold" => 0.001)
+        result, mock, text = cloud_pmap_with_config(x -> x + 1, 1:6; extra=extra)
+        @test result == collect(2:7)
+        @test length(calls(mock, "ecs", "RunTask")) == 2
+        taskdef = only(calls(mock, "ecs", "RegisterTaskDefinition"))[3]
+        @test (taskdef["cpu"], taskdef["memory"]) == ("2048", "4096")
+        run = first(calls(mock, "ecs", "RunTask"))[3]
+        @test run["capacityProviderStrategy"] == [Dict("capacityProvider" => "FARGATE_SPOT", "weight" => 1)]
+        @test occursin("alert threshold", text)
+        @test last(manifest_writes(mock))[:spot] == true
+
+        result, mock, text = cloud_pmap_with_config(x -> x + 1, 1:6; extra=extra,
+                                                    workers=3, cpu=1, memory="2GB", spot=false,
+                                                    cost_alert=1000.0)
+        @test result == collect(2:7)
+        @test length(calls(mock, "ecs", "RunTask")) == 3
+        taskdef = only(calls(mock, "ecs", "RegisterTaskDefinition"))[3]
+        @test (taskdef["cpu"], taskdef["memory"]) == ("1024", "2048")
+        @test !occursin("alert threshold", text)
+
+        # max_cost_per_job from the config; 0 there means no limit.
+        err, mock, _ = cloud_pmap_with_config(identity, 1:4; extra=Dict("max_cost_per_job" => 0.0001),
+                                              mock=MockAWS())
+        @test err isa BurstCostLimitError && isempty(mock.calls)
+        result, _, _ = cloud_pmap_with_config(identity, 1:4; extra=Dict("max_cost_per_job" => 0))
+        @test result == [1, 2, 3, 4]
+    end
+
+    @testset "spot: FARGATE_SPOT capacity provider instead of a launch type" begin
+        for spot in (false, true)
+            mock = MockAWS(on_run_task=simulated_worker())
+            session = Session(cfg=mock_session_config(), workers=2, spot=spot, aws_config=mock_config(mock))
+            quietly(() -> run!(session, [1, 2], identity, "img:tag"))
+            for (_, _, params) in calls(mock, "ecs", "RunTask")
+                if spot
+                    @test !haskey(params, "launchType")
+                    @test params["capacityProviderStrategy"] ==
+                          [Dict("capacityProvider" => "FARGATE_SPOT", "weight" => 1)]
+                else
+                    @test params["launchType"] == "FARGATE"
+                    @test !haskey(params, "capacityProviderStrategy")
+                end
+                @test haskey(params, "networkConfiguration")
+            end
+        end
+    end
+
 end
