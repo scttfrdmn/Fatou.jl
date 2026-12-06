@@ -34,6 +34,7 @@ include("mock_aws.jl")
     include("unit/session_tests.jl")
     include("unit/run_tests.jl")
     include("unit/worker_tests.jl")
+    include("unit/env_tests.jl")
     include("unit/manager_tests.jl")
     include("unit/macro_tests.jl")
 end

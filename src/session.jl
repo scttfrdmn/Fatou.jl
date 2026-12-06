@@ -171,7 +171,7 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
     manifest = Dict(
         "session_id" => session_id,
         "language" => "julia",
-        "library_version" => "0.1.0",
+        "library_version" => string(LIBRARY_VERSION),
         "status" => "initializing",
         "workers_requested" => session.workers,
         "workers_actual" => actual_workers,

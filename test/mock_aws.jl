@@ -24,13 +24,14 @@ mutable struct MockAWS
     task_status::Dict{String,String}             # task ARN => ECS lastStatus
     task_counter::Int
     on_run_task::Function                        # (mock, params) -> nothing
+    ecr_error::Union{String,Nothing}             # error code every ECR call fails with
 end
 
 function MockAWS(; images=String[], default_vpc="vpc-0default",
                  default_subnets=["subnet-0aaa", "subnet-0bbb"],
-                 on_run_task=(mock, params) -> nothing)
+                 on_run_task=(mock, params) -> nothing, ecr_error=nothing)
     MockAWS(Dict{String,Vector{UInt8}}(), Any[], Set{String}(images), default_vpc,
-            collect(String, default_subnets), Dict{String,String}(), 0, on_run_task)
+            collect(String, default_subnets), Dict{String,String}(), 0, on_run_task, ecr_error)
 end
 
 struct MockAWSConfig <: AWS.AbstractAWSConfig
@@ -131,7 +132,9 @@ function _mock_json(mock::MockAWS, request::AWS.Request)
     params = JSON3.read(String(_bytes(request.content)), Dict{String,Any})
     push!(mock.calls, (request.service, operation, params))
 
-    if request.service == "ecr" && operation == "DescribeImages"
+    if request.service == "ecr" && mock.ecr_error !== nothing
+        return 400, "application/x-amz-json-1.1", Vector{UInt8}("mock $(mock.ecr_error)"), mock.ecr_error
+    elseif request.service == "ecr" && operation == "DescribeImages"
         repo = params["repositoryName"]
         tag = params["imageIds"][1]["imageTag"]
         "$repo:$tag" in mock.images ||

@@ -84,9 +84,13 @@ export BurstSetupError
 export SessionStatus
 export DetachedSession
 
-export VERSION
-
-const VERSION = "0.1.0"
+# The package version from Project.toml, written to every session manifest.
+# Not named VERSION: that would shadow Base.VERSION inside the module and, if
+# exported, make `VERSION` ambiguous for every `using Fatou`.
+const LIBRARY_VERSION = let project = joinpath(dirname(@__DIR__), "Project.toml")
+    include_dependency(project)
+    VersionNumber(TOML.parsefile(project)["version"])
+end
 
 # ── cloud_pmap ────────────────────────────────────────────────────────────────
 
@@ -109,7 +113,8 @@ Drop-in replacement for `pmap(f, items)`.
 - `cost_alert=nothing`: warn when cost approaches threshold (USD/hr)
 - `timeout=nothing`: timeout in seconds
 - `region=nothing`: AWS region override
-- `arch="amd64"`: CPU architecture (`"amd64"` or `"arm64"` for Graviton)
+- `arch="amd64"`: CPU architecture (`"amd64"` or `"arm64"` for Graviton); the worker
+  image is built and tagged for it
 - `on_error=nothing`: handler called with the exception for each failed item; its
   return value is used as that item's result. When set, `BurstPartialError` is
   never thrown. Matches the convention of Julia's stdlib `pmap`. A chunk fails as a
@@ -147,7 +152,7 @@ function cloud_pmap(
         cfg = Config(cfg; region=region)
     end
 
-    image_uri = ensure_image(cfg; aws_config=aws_config)
+    image_uri = ensure_image(cfg; arch=arch, aws_config=aws_config)
 
     session = Session(
         cfg       = cfg,
