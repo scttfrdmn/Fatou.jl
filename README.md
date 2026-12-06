@@ -1,5 +1,7 @@
 # Fatou.jl
 
+[![Docs](https://img.shields.io/badge/docs-burst--core.dev-blue)](https://burst-core.dev/fatou/)
+
 Cloud bursting for Julia — run `pmap()` on AWS ECS Fargate workers with one line of code.
 
 Named after Pierre Fatou (1878–1929). The Fatou set is the complement of the Julia set in complex dynamics — latent potential, activated on demand.

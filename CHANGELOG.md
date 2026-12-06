@@ -2,6 +2,12 @@
 
 All notable changes to Fatou.jl are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Docs pages for https://burst-core.dev/fatou/ (mkdocs.yml, docs/)
+
 ## [0.1.0] — 2026-04-08
 
 Initial release of Fatou.jl — the Julia member of the burst cloud-bursting library family.
@@ -68,4 +74,5 @@ sessions/{session_id}/tasks/{task_id}.status
 sessions/{session_id}/tasks/{task_id}.error
 ```
 
+[Unreleased]: https://github.com/scttfrdmn/Fatou.jl/compare/v0.2.0...HEAD
 [0.1.0]: https://github.com/scttfrdmn/Fatou.jl/releases/tag/v0.1.0
