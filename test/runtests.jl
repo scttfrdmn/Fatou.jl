@@ -21,6 +21,9 @@ using Fatou: BurstCostLimitError, BurstTimeoutError, BurstSetupError
 using Fatou: run!, _count_statuses, _cleanup_tasks!
 using Distributed: ClusterManager
 
+# In-memory S3/ECS/ECR/EC2 for the unit tests (see the file's docstring).
+include("mock_aws.jl")
+
 # ── Unit tests ────────────────────────────────────────────────────────────────
 
 @testset "Fatou.jl" begin
@@ -29,6 +32,8 @@ using Distributed: ClusterManager
     include("unit/cost_tests.jl")
     include("unit/serialize_tests.jl")
     include("unit/session_tests.jl")
+    include("unit/run_tests.jl")
+    include("unit/worker_tests.jl")
     include("unit/manager_tests.jl")
     include("unit/macro_tests.jl")
 end

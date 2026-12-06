@@ -6,31 +6,29 @@ Self-contained — no Fatou.jl imports. Runs inside the Docker container.
 Modes (via BURST_MODE env var):
   "task"   (default) — download task file, execute fn(item) for each item, upload result
   "worker"           — start Julia distributed worker, TCP-connect back to client
+
+`main()` runs only when this file is the program (`julia worker.jl`), so tests
+can `include` it and call the functions directly.
 """
 
 using Distributed
+using Serialization
 using AWS
 using AWS: @service
 @service S3 use_response_type = true
 using JLD2
 
-const SESSION_ID = ENV["BURST_SESSION_ID"]
-const TASK_ID    = ENV["BURST_TASK_ID"]
-const BUCKET     = ENV["BURST_S3_BUCKET"]
-const REGION     = get(ENV, "BURST_REGION", "us-east-1")
-const MODE       = get(ENV, "BURST_MODE", "task")
-
-function task_key(suffix::String) :: String
-    "sessions/$(SESSION_ID)/tasks/$(TASK_ID).$(suffix)"
+function task_key(session_id::String, task_id::String, suffix::String) :: String
+    "sessions/$(session_id)/tasks/$(task_id).$(suffix)"
 end
 
-function s3_put(aws_cfg, key::String, body::Vector{UInt8}) :: Nothing
-    S3.put_object(BUCKET, key, Dict("body" => body); aws_config=aws_cfg)
+function s3_put(aws_cfg, bucket::String, key::String, body::Vector{UInt8}) :: Nothing
+    S3.put_object(bucket, key, Dict("body" => body); aws_config=aws_cfg)
     nothing
 end
 
-function s3_get(aws_cfg, key::String) :: Vector{UInt8}
-    resp = S3.get_object(BUCKET, key; aws_config=aws_cfg)
+function s3_get(aws_cfg, bucket::String, key::String) :: Vector{UInt8}
+    resp = S3.get_object(bucket, key; aws_config=aws_cfg)
     resp.body
 end
 
@@ -58,23 +56,43 @@ function serialize_result(result) :: Vector{UInt8}
     take!(buf)
 end
 
-function run_task_mode(aws_cfg) :: Nothing
-    s3_put(aws_cfg, task_key("status"), Vector{UInt8}("running"))
+"""
+    execute_task(task_data) -> Vector{UInt8}
+
+Decodes a `.task` object, applies its function to every item, and returns the
+encoded `.result`. Throws whatever the function throws.
+"""
+function execute_task(task_data::Vector{UInt8}) :: Vector{UInt8}
+    fn, items = deserialize_task(task_data)
+    # Deserializing an anonymous function defines its method in a newer world
+    # than this running function; invokelatest is how Distributed calls them too.
+    results = [Base.invokelatest(fn, item) for item in items]
+    serialize_result(results)
+end
+
+"""
+    run_task_mode(aws_cfg, bucket, session_id, task_id) -> Bool
+
+Runs one chunk: `.status` = `running`, then `.result` and `.status` = `done`.
+On any error it writes the error text to `.error` and `.status` = `failed`
+and returns `false`.
+"""
+function run_task_mode(aws_cfg, bucket::String, session_id::String, task_id::String) :: Bool
+    key(suffix) = task_key(session_id, task_id, suffix)
+    s3_put(aws_cfg, bucket, key("status"), Vector{UInt8}("running"))
 
     try
-        task_data = s3_get(aws_cfg, task_key("task"))
-        fn, items = deserialize_task(task_data)
-        results = [fn(item) for item in items]
-        result_data = serialize_result(results)
-        s3_put(aws_cfg, task_key("result"), result_data)
-        s3_put(aws_cfg, task_key("status"), Vector{UInt8}("done"))
+        result_data = execute_task(s3_get(aws_cfg, bucket, key("task")))
+        s3_put(aws_cfg, bucket, key("result"), result_data)
+        s3_put(aws_cfg, bucket, key("status"), Vector{UInt8}("done"))
+        return true
     catch e
         err_msg = sprint(showerror, e, catch_backtrace())
-        s3_put(aws_cfg, task_key("error"), Vector{UInt8}(err_msg))
-        s3_put(aws_cfg, task_key("status"), Vector{UInt8}("failed"))
-        exit(1)
+        println(stderr, err_msg)
+        s3_put(aws_cfg, bucket, key("error"), Vector{UInt8}(err_msg))
+        s3_put(aws_cfg, bucket, key("status"), Vector{UInt8}("failed"))
+        return false
     end
-    nothing
 end
 
 function run_worker_mode() :: Nothing
@@ -90,14 +108,18 @@ function run_worker_mode() :: Nothing
 end
 
 function main() :: Nothing
-    aws_cfg = global_aws_config(region=REGION)
-
-    if MODE == "worker"
+    mode = get(ENV, "BURST_MODE", "task")
+    if mode == "worker"
         run_worker_mode()
     else
-        run_task_mode(aws_cfg)
+        aws_cfg = global_aws_config(region=get(ENV, "BURST_REGION", "us-east-1"))
+        ok = run_task_mode(aws_cfg, ENV["BURST_S3_BUCKET"], ENV["BURST_SESSION_ID"],
+                           ENV["BURST_TASK_ID"])
+        ok || exit(1)
     end
     nothing
 end
 
-main()
+if abspath(PROGRAM_FILE) == @__FILE__
+    main()
+end

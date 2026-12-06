@@ -63,14 +63,14 @@ function _generate_precompile_jl(packages::Vector{String}) :: String
     join(["using $p" for p in packages], "\n") * "\n"
 end
 
-function ensure_image(cfg::Config) :: String
+function ensure_image(cfg::Config; aws_config=nothing) :: String
     _, env_hash = capture_environment()
     repo_name = "burst-workers-julia"
     tag = env_hash
     ecr_uri = "$(cfg.ecr_base_uri)/$(repo_name):$(tag)"
 
     # Check ECR for existing image
-    aws_config = global_aws_config(region=cfg.region)
+    aws_config = _aws_config(cfg, aws_config)
     image_exists = try
         ECR.describe_images(cfg.ecr_base_uri, Dict(
             "repositoryName" => repo_name,

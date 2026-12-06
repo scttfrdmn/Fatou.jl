@@ -98,6 +98,7 @@ mutable struct Session
     cost_alert::Union{Float64, Nothing}
     timeout::Union{Int, Nothing}
     arch::String
+    aws_config::Any         # AWS.jl config for every call; `nothing` = global_aws_config(region)
 end
 
 function Session(;
@@ -111,9 +112,15 @@ function Session(;
     cost_alert::Union{Float64, Nothing} = nothing,
     timeout::Union{Int, Nothing} = nothing,
     arch::String = "amd64",
+    aws_config = nothing,
 )
-    Session(cfg, workers, cpu, memory_gb, backend, spot, max_cost, cost_alert, timeout, arch)
+    Session(cfg, workers, cpu, memory_gb, backend, spot, max_cost, cost_alert, timeout, arch,
+            aws_config)
 end
+
+_aws_config(cfg::Config, aws_config) =
+    aws_config === nothing ? global_aws_config(region=cfg.region) : aws_config
+_aws_config(session::Session) = _aws_config(session.cfg, session.aws_config)
 
 function run!(session::Session, items::Vector, fn::Function, image_uri::String;
               on_error=nothing) :: Vector
@@ -130,7 +137,7 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
         end
     end
 
-    aws_config = global_aws_config(region=cfg.region)
+    aws_config = _aws_config(session)
 
     actual_workers = min(session.workers, length(items))
 
@@ -195,10 +202,13 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
     _launch_workers!(session, aws_config, session_id, image_uri, chunk_count)
     print_submitted(chunk_count)
 
-    # Poll until done
+    # Poll until every chunk is done or failed
     deadline = session.timeout !== nothing ? start_time + session.timeout : nothing
-    poll_result = _poll_until_done!(session, aws_config, cfg.s3_bucket, session_id, chunk_count,
-                                    start_time, deadline; on_error=on_error)
+    statuses = _poll_until_done!(session, aws_config, cfg.s3_bucket, session_id, chunk_count,
+                                 start_time, deadline)
+
+    # Download every result before deleting anything
+    outcomes = _download_chunks(aws_config, cfg.s3_bucket, session_id, statuses, length.(chunks))
 
     elapsed = time() - start_time
     print_completed("$(round(elapsed, digits=1))s")
@@ -207,27 +217,105 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
 
     _cleanup_tasks!(aws_config, cfg.s3_bucket, session_id, chunk_count)
 
-    # Tolerant mode: _poll_until_done! returned assembled results directly
-    if poll_result !== nothing
-        return vcat(poll_result...)
+    _assemble(outcomes, length.(chunks); on_error=on_error)
+end
+
+"""
+    _download_chunks(aws_config, bucket, session_id, statuses, sizes) -> Vector
+
+Downloads each chunk's outcome in parallel: the decoded `.result` vector of a
+`done` chunk, or a `BurstError` for a `failed` chunk (its `.error` text) and
+for a `done` chunk whose result is missing, unreadable or of the wrong length.
+`sizes[i]` is chunk `i`'s item count, or `nothing` when unknown.
+"""
+function _download_chunks(aws_config, bucket::String, session_id::String,
+                          statuses::Vector{String}, sizes) :: Vector{Any}
+    outcomes = Vector{Any}(undef, length(statuses))
+    @sync for i in eachindex(statuses)
+        @async outcomes[i] = _download_chunk(aws_config, bucket, session_id, i - 1,
+                                             statuses[i], sizes[i])
+    end
+    outcomes
+end
+
+function _download_chunk(aws_config, bucket::String, session_id::String, index::Int,
+                         status::String, expected)
+    tid = task_id(index)
+    if status != "done"
+        msg = _s3_get_text(aws_config, bucket, _task_key(session_id, index, "error"))
+        return BurstError(something(msg, "$(tid) failed (no .error object)"))
+    end
+    data = _s3_get(aws_config, bucket, _task_key(session_id, index, "result"))
+    data === nothing && return BurstError("$(tid) is done but its .result object is missing")
+    result = try
+        deserialize_result(data)
+    catch e
+        return BurstError("$(tid): could not decode .result: $(sprint(showerror, e))")
+    end
+    if !(result isa AbstractVector)
+        return BurstError("$(tid): .result is a $(typeof(result)), not a Vector")
+    elseif expected !== nothing && length(result) != expected
+        return BurstError("$(tid): .result has $(length(result)) entries, expected $(expected)")
+    end
+    result
+end
+
+"""
+    _assemble(outcomes, sizes; on_error=nothing) -> Vector
+
+Flattens per-chunk outcomes into one entry per item, in input order. A failed
+chunk contributes its error to each of its items. With no failures it returns
+the results. Otherwise it throws `BurstPartialError`, or, with `on_error`,
+replaces each failed item with `on_error(ErrorException(message))`.
+"""
+function _assemble(outcomes::Vector, sizes::Vector{Int}; on_error=nothing) :: Vector
+    n = sum(sizes; init=0)
+    results = Vector{Any}(nothing, n)
+    errors  = Vector{Any}(nothing, n)
+    pos = 0
+    for (outcome, len) in zip(outcomes, sizes)
+        if outcome isa BurstError
+            for j in 1:len
+                errors[pos + j] = BurstError(outcome.message)
+            end
+        else
+            results[pos+1:pos+len] = outcome
+        end
+        pos += len
     end
 
-    # Download results in parallel
-    results_chunks = Vector{Vector}(undef, chunk_count)
-    @sync for i in 1:chunk_count
-        @async begin
-            data = _s3_get(aws_config, cfg.s3_bucket, _task_key(session_id, i - 1, "result"))
-            results_chunks[i] = data === nothing ? [] : deserialize_result(data)
+    failed = count(!isnothing, errors)
+    failed == 0 && return identity.(results)
+    on_error === nothing && throw(BurstPartialError(results, errors, failed, n - failed))
+    for i in 1:n
+        if errors[i] !== nothing
+            results[i] = on_error(ErrorException(errors[i].message))
         end
     end
-
-    vcat(results_chunks...)
+    identity.(results)
 end
 
 function _register_task_definition(aws_config, session::Session, cfg, session_id::String,
                                     image_uri::String) :: String
-    params = Dict(
-        "family" => "burst-$(session_id)",
+    family = "burst-$(session_id)"
+    container_definitions = [Dict(
+        "name" => "burst-worker",
+        "image" => image_uri,
+        "essential" => true,
+        "environment" => [
+            Dict("name" => "BURST_LANG", "value" => "julia"),
+        ],
+        "logConfiguration" => Dict(
+            "logDriver" => "awslogs",
+            "options" => Dict(
+                "awslogs-group" => "/burst/workers",
+                "awslogs-region" => cfg.region,
+                "awslogs-stream-prefix" => "burst",
+                "awslogs-create-group" => "true",
+            ),
+        ),
+    )]
+    params = Dict{String,Any}(
         "taskRoleArn" => cfg.task_role_arn,
         "executionRoleArn" => cfg.execution_role_arn,
         "networkMode" => "awsvpc",
@@ -238,32 +326,70 @@ function _register_task_definition(aws_config, session::Session, cfg, session_id
             "cpuArchitecture" => session.arch == "arm64" ? "ARM64" : "X86_64",
             "operatingSystemFamily" => "LINUX",
         ),
-        "containerDefinitions" => [Dict(
-            "name" => "burst-worker",
-            "image" => image_uri,
-            "essential" => true,
-            "environment" => [
-                Dict("name" => "BURST_LANG", "value" => "julia"),
-            ],
-            "logConfiguration" => Dict(
-                "logDriver" => "awslogs",
-                "options" => Dict(
-                    "awslogs-group" => "/burst/workers",
-                    "awslogs-region" => cfg.region,
-                    "awslogs-stream-prefix" => "burst",
-                    "awslogs-create-group" => "true",
-                ),
-            ),
-        )],
     )
-    resp = ECS.register_task_definition(params; aws_config=aws_config)
+    resp = ECS.register_task_definition(container_definitions, family, params;
+                                        aws_config=aws_config)
     return resp["taskDefinition"]["taskDefinitionArn"]
 end
 
+# XMLDict gives a single <item> as a dict and several as a vector.
+function _xml_items(set)
+    set isa AbstractDict || return Any[]
+    items = get(set, "item", nothing)
+    items === nothing && return Any[]
+    items isa AbstractVector ? items : Any[items]
+end
+
+"""
+    _default_subnets(aws_config) -> Vector{String}
+
+The default-for-AZ subnets of the region's default VPC, where `RunTask` places
+Fargate workers. This is the network aji uses. Throws `BurstSetupError` when
+there is no default VPC or it has no default subnets.
+"""
+function _default_subnets(aws_config) :: Vector{String}
+    vpcs = EC2.describe_vpcs(
+        Dict{String,Any}("Filter" => [Dict("Name" => "isDefault", "Value" => ["true"])]);
+        aws_config=aws_config)
+    vpc_items = _xml_items(get(parse(vpcs), "vpcSet", nothing))
+    if isempty(vpc_items)
+        throw(BurstSetupError(
+            "network",
+            "no default VPC in region $(AWS.region(aws_config))",
+            "Create one with 'aws ec2 create-default-vpc'; Fatou.jl runs Fargate workers in the default VPC's subnets",
+        ))
+    end
+    vpc_id = vpc_items[1]["vpcId"]
+    subnets = EC2.describe_subnets(
+        Dict{String,Any}("Filter" => [
+            Dict("Name" => "vpc-id", "Value" => [vpc_id]),
+            Dict("Name" => "default-for-az", "Value" => ["true"]),
+        ]);
+        aws_config=aws_config)
+    ids = String[item["subnetId"] for item in _xml_items(get(parse(subnets), "subnetSet", nothing))]
+    if isempty(ids)
+        throw(BurstSetupError(
+            "network",
+            "no default subnets in default VPC $(vpc_id)",
+            "Create them with 'aws ec2 create-default-subnet --availability-zone <az>' for each availability zone",
+        ))
+    end
+    ids
+end
+
+"""
+    _launch_workers!(session, aws_config, session_id, image_uri, chunk_count) -> Vector{String}
+
+Registers the session's task definition and starts one ECS task per chunk.
+Returns the task ARNs in chunk order. Throws `BurstError` if ECS reports a
+failure for any task.
+"""
 function _launch_workers!(session::Session, aws_config, session_id::String,
-                           image_uri::String, chunk_count::Int)
+                           image_uri::String, chunk_count::Int) :: Vector{String}
     cfg = session.cfg
+    subnets = session.backend == "fargate" ? _default_subnets(aws_config) : String[]
     task_def_arn = _register_task_definition(aws_config, session, cfg, session_id, image_uri)
+    task_arns = String[]
     for i in 0:(chunk_count - 1)
         tid = task_id(i)
         overrides = Dict(
@@ -279,42 +405,55 @@ function _launch_workers!(session::Session, aws_config, session_id::String,
                 ],
             )],
         )
-        params = Dict(
+        params = Dict{String,Any}(
             "cluster" => cfg.ecs_cluster,
-            "taskDefinition" => task_def_arn,
             "launchType" => uppercase(session.backend),
             "overrides" => overrides,
         )
         if session.backend == "fargate"
             params["networkConfiguration"] = Dict(
                 "awsvpcConfiguration" => Dict(
-                    "subnets" => String[],
+                    "subnets" => subnets,
                     "assignPublicIp" => "ENABLED",
                 ),
             )
         end
-        ECS.run_task(params; aws_config=aws_config)
+        resp = parse(ECS.run_task(task_def_arn, params; aws_config=aws_config))
+        failures = get(resp, "failures", [])
+        if !isempty(failures)
+            f = first(failures)
+            reason = get(f, "reason", "unknown reason")
+            detail = get(f, "detail", nothing)
+            throw(BurstError("launching $(tid): ECS RunTask failure: $(reason)" *
+                             (detail === nothing ? "" : " — $(detail)")))
+        end
+        tasks = get(resp, "tasks", [])
+        isempty(tasks) && throw(BurstError("launching $(tid): ECS RunTask returned no task"))
+        push!(task_arns, first(tasks)["taskArn"])
     end
+    task_arns
+end
+
+function _read_statuses(aws_config, bucket::String, session_id::String, chunk_count::Int) :: Vector{String}
+    [something(_s3_get_text(aws_config, bucket, _task_key(session_id, i, "status")), "pending")
+     for i in 0:(chunk_count - 1)]
 end
 
 function _count_statuses(aws_config, bucket::String, session_id::String, chunk_count::Int) :: Tuple{Int,Int}
-    done = 0
-    failed = 0
-    for i in 0:(chunk_count - 1)
-        status = _s3_get_text(aws_config, bucket, _task_key(session_id, i, "status"))
-        if status == "done"
-            done += 1
-        elseif status == "failed"
-            failed += 1
-        end
-    end
-    done, failed
+    statuses = _read_statuses(aws_config, bucket, session_id, chunk_count)
+    count(==("done"), statuses), count(==("failed"), statuses)
 end
 
+"""
+    _poll_until_done!(session, aws_config, bucket, session_id, chunk_count, start_time, deadline)
+
+Reads every chunk's `.status` every 2 seconds until each is `done` or
+`failed`, and returns the statuses in chunk order. Throws `BurstTimeoutError`
+once `deadline` (a `time()` value, or `nothing`) has passed.
+"""
 function _poll_until_done!(session::Session, aws_config, bucket::String, session_id::String,
                            chunk_count::Int, start_time::Float64,
-                           deadline::Union{Float64, Nothing};
-                           on_error=nothing)
+                           deadline::Union{Float64, Nothing}) :: Vector{String}
     while true
         if deadline !== nothing && time() > deadline
             elapsed = time() - start_time
@@ -323,39 +462,12 @@ function _poll_until_done!(session::Session, aws_config, bucket::String, session
             throw(BurstTimeoutError(session_id, session.timeout, status))
         end
 
-        done, failed = _count_statuses(aws_config, bucket, session_id, chunk_count)
+        statuses = _read_statuses(aws_config, bucket, session_id, chunk_count)
+        finished = count(st -> st == "done" || st == "failed", statuses)
         elapsed = time() - start_time
-        print_progress(done + failed, chunk_count, "$(round(elapsed, digits=1))s")
+        print_progress(finished, chunk_count, "$(round(elapsed, digits=1))s")
 
-        if done + failed >= chunk_count
-            if failed > 0
-                # Partial failure — collect what we have
-                results = Vector{Any}(nothing, chunk_count)
-                errors  = Vector{Any}(nothing, chunk_count)
-                for i in 0:(chunk_count - 1)
-                    st = _s3_get_text(aws_config, bucket, _task_key(session_id, i, "status"))
-                    if st == "done"
-                        data = _s3_get(aws_config, bucket, _task_key(session_id, i, "result"))
-                        results[i + 1] = data === nothing ? nothing : deserialize_result(data)
-                    else
-                        err_msg = _s3_get_text(aws_config, bucket, _task_key(session_id, i, "error"))
-                        errors[i + 1] = BurstError(something(err_msg, "unknown error"))
-                    end
-                end
-                if on_error !== nothing
-                    # Tolerant mode: map failed chunks through on_error instead of throwing
-                    for i in 1:chunk_count
-                        if errors[i] !== nothing
-                            results[i] = [on_error(ErrorException(errors[i].message))]
-                        end
-                    end
-                    return results
-                else
-                    throw(BurstPartialError(results, errors))
-                end
-            end
-            return nothing
-        end
+        finished >= chunk_count && return statuses
 
         sleep(2.0)
     end
@@ -376,10 +488,13 @@ end
 struct DetachedSession
     session_id::String
     cfg::Config
+    aws_config::Any         # `nothing` = global_aws_config(region=cfg.region)
 end
 
+DetachedSession(session_id::String, cfg::Config) = DetachedSession(session_id, cfg, nothing)
+
 function status(ds::DetachedSession) :: SessionStatus
-    aws_config = global_aws_config(region=ds.cfg.region)
+    aws_config = _aws_config(ds.cfg, ds.aws_config)
     data = _s3_get(aws_config, ds.cfg.s3_bucket, _manifest_key(ds.session_id))
     data === nothing && throw(BurstError("Session $(ds.session_id) manifest not found"))
     m = JSON3.read(String(data))
@@ -397,7 +512,7 @@ function status(ds::DetachedSession) :: SessionStatus
 end
 
 function collect!(ds::DetachedSession; timeout::Union{Int, Nothing} = nothing) :: Vector
-    aws_config = global_aws_config(region=ds.cfg.region)
+    aws_config = _aws_config(ds.cfg, ds.aws_config)
     data = _s3_get(aws_config, ds.cfg.s3_bucket, _manifest_key(ds.session_id))
     data === nothing && throw(BurstError("Session $(ds.session_id) manifest not found"))
     m = JSON3.read(String(data))
@@ -407,26 +522,32 @@ function collect!(ds::DetachedSession; timeout::Union{Int, Nothing} = nothing) :
     workers = get(m, :workers_actual, chunk_count)
 
     rate = estimate_cost_per_hour(cpu, memory_gb, workers)
-    session = Session(cfg=ds.cfg, workers=workers, cpu=cpu, memory_gb=memory_gb, timeout=timeout)
+    session = Session(cfg=ds.cfg, workers=workers, cpu=cpu, memory_gb=memory_gb, timeout=timeout,
+                      aws_config=ds.aws_config)
 
     start_time = time()
     deadline = timeout !== nothing ? start_time + timeout : nothing
-    _poll_until_done!(session, aws_config, ds.cfg.s3_bucket, ds.session_id,
-                      chunk_count, start_time, deadline)
+    statuses = _poll_until_done!(session, aws_config, ds.cfg.s3_bucket, ds.session_id,
+                                 chunk_count, start_time, deadline)
 
-    results_chunks = Vector{Vector}(undef, chunk_count)
-    @sync for i in 1:chunk_count
-        @async begin
-            rd = _s3_get(aws_config, ds.cfg.s3_bucket,
-                         _task_key(ds.session_id, i - 1, "result"))
-            results_chunks[i] = rd === nothing ? [] : deserialize_result(rd)
-        end
-    end
-    vcat(results_chunks...)
+    outcomes = _download_chunks(aws_config, ds.cfg.s3_bucket, ds.session_id, statuses,
+                                fill(nothing, chunk_count))
+    # A failed chunk has no result to count, so read its item count from its .task.
+    sizes = [outcome isa BurstError ?
+                 _task_size(aws_config, ds.cfg.s3_bucket, ds.session_id, i - 1) : length(outcome)
+             for (i, outcome) in enumerate(outcomes)]
+    _assemble(outcomes, sizes)
+end
+
+function _task_size(aws_config, bucket::String, session_id::String, index::Int) :: Int
+    data = _s3_get(aws_config, bucket, _task_key(session_id, index, "task"))
+    data === nothing && throw(BurstError(
+        "$(task_id(index)) failed and its .task object is gone, so its item count is unknown"))
+    length(deserialize_task(data)[2])
 end
 
 function cleanup!(ds::DetachedSession)
-    aws_config = global_aws_config(region=ds.cfg.region)
+    aws_config = _aws_config(ds.cfg, ds.aws_config)
     bucket = ds.cfg.s3_bucket
     prefix = "sessions/$(ds.session_id)/"
 
@@ -453,9 +574,10 @@ function cleanup!(ds::DetachedSession)
     _s3_delete_objects(aws_config, bucket, keys)
 end
 
-function attach(session_id::String; cfg::Union{Config, Nothing} = nothing) :: DetachedSession
+function attach(session_id::String; cfg::Union{Config, Nothing} = nothing,
+                aws_config = nothing) :: DetachedSession
     if cfg === nothing
         cfg = load_config()
     end
-    DetachedSession(session_id, cfg)
+    DetachedSession(session_id, cfg, aws_config)
 end
