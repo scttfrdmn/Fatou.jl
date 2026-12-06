@@ -104,13 +104,16 @@ Drop-in replacement for `pmap(f, items)`.
 # Arguments
 - `f`: function to apply to each item
 - `items`: collection of inputs
-- `workers=10`: number of Fargate workers
-- `cpu=1`: vCPUs per worker
-- `memory="2GB"`: memory per worker
-- `backend=:fargate`: `:fargate` or `:ec2`
-- `spot=false`: use Spot capacity
-- `max_cost=nothing`: abort if estimated cost exceeds limit (USD)
-- `cost_alert=nothing`: warn when cost approaches threshold (USD/hr)
+- `workers`: number of Fargate workers (default: config `default_workers`, 10)
+- `cpu`: vCPUs per worker (default: config `default_cpu`, 1)
+- `memory`: memory per worker, e.g. `"4GB"` (default: config `default_memory_gb`, 2)
+- `backend`: `:fargate` or `:ec2` (default: config `backend`, `:fargate`)
+- `spot`: run on Fargate Spot capacity (`FARGATE_SPOT`); tasks can be interrupted
+  (default: config `spot`, `false`)
+- `max_cost`: raise `BurstCostLimitError` before any AWS call if the estimated
+  hourly cost exceeds this (USD) (default: config `max_cost_per_job`; 0 there means no limit)
+- `cost_alert`: warn when the estimated hourly cost exceeds this (USD/hr)
+  (default: config `cost_alert_threshold`; 0 there means none)
 - `timeout=nothing`: timeout in seconds
 - `region=nothing`: AWS region override
 - `arch="amd64"`: CPU architecture (`"amd64"` or `"arm64"` for Graviton); the worker
@@ -121,6 +124,11 @@ Drop-in replacement for `pmap(f, items)`.
   whole, so each of its items gets the chunk's error.
 - `aws_config=nothing`: AWS.jl config for every AWS call; `nothing` uses
   `global_aws_config(region=...)`
+
+Keywords left out take their value from `~/.burst/config.json` (see
+`load_config`); keywords you pass override it.
+
+Empty `items` returns `[]` without reading the config or calling AWS.
 
 # Example
 ```julia
@@ -134,42 +142,48 @@ results = cloud_pmap(f, items; on_error = e -> missing)
 function cloud_pmap(
     f::Function,
     items;
-    workers::Int = 10,
-    cpu::Int = 1,
-    memory::String = "2GB",
-    backend::Symbol = :fargate,
-    spot::Bool = false,
-    max_cost::Union{Float64, Nothing} = nothing,
-    cost_alert::Union{Float64, Nothing} = nothing,
+    workers::Union{Int, Nothing} = nothing,
+    cpu::Union{Int, Nothing} = nothing,
+    memory::Union{String, Nothing} = nothing,
+    backend::Union{Symbol, Nothing} = nothing,
+    spot::Union{Bool, Nothing} = nothing,
+    max_cost::Union{Real, Nothing} = nothing,
+    cost_alert::Union{Real, Nothing} = nothing,
     timeout::Union{Int, Nothing} = nothing,
     region::Union{String, Nothing} = nothing,
     arch::String = "amd64",
     on_error = nothing,
     aws_config = nothing,
 ) :: Vector
+    items = collect(items)
+    isempty(items) && return []
+
     cfg = load_config()
     if region !== nothing
         cfg = Config(cfg; region=region)
     end
 
-    image_uri = ensure_image(cfg; arch=arch, aws_config=aws_config)
-
+    # Config file values fill in the keywords that weren't passed. In the
+    # config, 0 means "no limit" for max_cost_per_job and cost_alert_threshold.
+    limit(kw, configured) = kw !== nothing ? Float64(kw) : configured > 0 ? configured : nothing
     session = Session(
         cfg       = cfg,
-        workers   = workers,
-        cpu       = cpu,
-        memory_gb = parse_memory_gb(memory),
-        backend   = string(backend),
-        spot      = spot,
-        max_cost  = max_cost,
-        cost_alert = cost_alert,
+        workers   = something(workers, cfg.default_workers),
+        cpu       = something(cpu, cfg.default_cpu),
+        memory_gb = memory === nothing ? cfg.default_memory_gb : parse_memory_gb(memory),
+        backend   = string(something(backend, cfg.backend)),
+        spot      = something(spot, cfg.spot),
+        max_cost  = limit(max_cost, cfg.max_cost_per_job),
+        cost_alert = limit(cost_alert, cfg.cost_alert_threshold),
         timeout   = timeout,
         arch      = arch,
         aws_config = aws_config,
         env_hash  = capture_environment()[2],
     )
+    _preflight(session)   # before the image, which may mean a long build
 
-    run!(session, collect(items), f, image_uri; on_error=on_error)
+    image_uri = ensure_image(cfg; arch=arch, aws_config=aws_config)
+    run!(session, items, f, image_uri; on_error=on_error)
 end
 
 end # module Fatou
