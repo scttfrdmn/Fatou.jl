@@ -176,7 +176,8 @@ BURST_INTEGRATION_TEST=1 julia --project test/runtests.jl
 
 - Julia 1.10+
 - AWS credentials with ECS, ECR, S3, and IAM permissions, plus `ec2:DescribeVpcs` and `ec2:DescribeSubnets` (tasks run in the default VPC's default subnets)
-- `burst-core` CLI installed (for `setup`, image build, and substrate)
+- `burst-core` CLI installed (for `setup`, image build, and substrate), and Docker or Podman for the image build
+- An active project with a `Manifest.toml` and no packages tracked by local path (`Pkg.develop`): the worker image installs that project
 
 ## License
 

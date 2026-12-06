@@ -1,5 +1,6 @@
-# Fatou.jl worker image
-# Built automatically by ensure_image() via burst-core image build.
+# Fatou.jl worker image, for manual development builds of this repository.
+# ensure_image() generates its own Dockerfile (src/env.jl) for the user's project
+# and builds it with burst-core image build.
 # Uses PackageCompiler.jl sysimage to reduce cold starts from 30-90s to ~2-3s.
 #
 # Build args:
@@ -14,6 +15,9 @@
 
 ARG JULIA_VERSION=1.10
 FROM julia:${JULIA_VERSION}
+
+# PackageCompiler links the sysimage with a C compiler; the julia image has none.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 

@@ -194,13 +194,13 @@
             "ecr_base_uri" => cfg.ecr_base_uri, "execution_role_arn" => cfg.execution_role_arn,
             "task_role_arn" => cfg.task_role_arn)))
         _, env_hash = Fatou.capture_environment()
-        mock = MockAWS(images=["burst-workers-julia:$(env_hash)"], on_run_task=simulated_worker())
+        mock = MockAWS(images=["burst-workers-julia:$(env_hash)-amd64"], on_run_task=simulated_worker())
         results = withenv("BURST_CONFIG_PATH" => path) do
             quietly(() -> cloud_pmap(x -> x + 1, 1:5; workers=2, aws_config=mock_config(mock)))
         end
         @test results == collect(2:6)
         image = only(calls(mock, "ecs", "RegisterTaskDefinition"))[3]["containerDefinitions"][1]["image"]
-        @test image == "$(cfg.ecr_base_uri)/burst-workers-julia:$(env_hash)"
+        @test image == "$(cfg.ecr_base_uri)/burst-workers-julia:$(env_hash)-amd64"
         rm(dir; recursive=true, force=true)
     end
 

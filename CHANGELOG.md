@@ -9,7 +9,14 @@ All notable changes to Fatou.jl are documented here.
 - `cloud_pmap` returns its results. `run!` deleted the task files before downloading the results, so a fully successful run returned `[]`; it now downloads first and deletes after, also when a chunk fails. A `done` chunk whose result is missing or unreadable fails its items instead of disappearing (#23).
 - The worker runs tasks: `worker.jl` imports `Serialization` (every task uses it) and calls the decoded function with `Base.invokelatest`. It reads its `BURST_*` variables in `main()`, which only runs when the file is the program (#24).
 - ECS tasks start: the task definition is registered with AWS.jl's `register_task_definition(containerDefinitions, family, params)`, `RunTask` gets the task definition ARN, and Fargate tasks get the default VPC's default subnets (as aji does; needs `ec2:DescribeVpcs` and `ec2:DescribeSubnets`). A missing default VPC raises `BurstSetupError`; a `RunTask` failure raises `BurstError` (#25).
+- Worker images can be built. The build context now holds the active project's `Project.toml` and `Manifest.toml` (the Dockerfile copied them from an empty context), the sysimage step is a script instead of a multi-line `RUN` that Docker couldn't parse, the image adds `AWS`, `JLD2` and `PackageCompiler` to the project and installs `gcc` for PackageCompiler. A project without a `Manifest.toml`, or with a package tracked by local path, raises `BurstSetupError` before the build. ECR errors other than "image not found" are raised instead of triggering a rebuild (#28).
+- `ensure_image` uses the running Julia's version for the image (`Fatou.VERSION` shadowed `Base.VERSION`), and `using Fatou` no longer makes `VERSION` undefined in your module (#27).
+- `arch="arm64"` gets an arm64 image: `ensure_image` passes `--arch` to `burst-core image build` and tags images `{env_hash}-{arch}`, as aji does. Images tagged with the bare env hash are not reused, so each environment builds once more (#29).
 - `BurstPartialError` and `on_error` work per item: `results` and `errors` have one entry per input item, a failed chunk gives each of its items its error, `on_error` is called once per failed item, and the counts are items, derived from `errors` (so a `nothing` result counts as a success). Applies to `collect!` too (#26).
+
+### Changed
+
+- `Fatou.VERSION` is removed; `Fatou.LIBRARY_VERSION` is the package version as a `VersionNumber`, read from `Project.toml`, and is what manifests record as `library_version` (#27).
 
 ### Added
 
