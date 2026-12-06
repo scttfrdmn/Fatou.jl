@@ -40,6 +40,13 @@
         @test Core.eval(m, :VERSION) === Base.VERSION
     end
 
+    @testset "Project.toml version is the latest CHANGELOG release" begin
+        changelog = read(joinpath(pkgdir(Fatou), "CHANGELOG.md"), String)
+        latest = VersionNumber(match(r"^## \[(\d+\.\d+\.\d+)\]"m, changelog).captures[1])
+        @test Fatou.LIBRARY_VERSION == latest
+        @test Fatou.LIBRARY_VERSION.major == 0   # stays 0.x
+    end
+
     @testset "build context holds every file the Dockerfile copies" begin
         project = sample_project()
         ctx = mktempdir()

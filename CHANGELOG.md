@@ -23,12 +23,29 @@ All notable changes to Fatou.jl are documented here.
 
 ### Changed
 
+- `Project.toml` says 0.2.0, the released version (it said 0.1.0), so `Fatou.LIBRARY_VERSION` and the manifests' `library_version` are 0.2.0 until the next release (#41).
 - `Fatou.VERSION` is removed; `Fatou.LIBRARY_VERSION` is the package version as a `VersionNumber`, read from `Project.toml`, and is what manifests record as `library_version` (#27).
 
 ### Added
 
 - `aws_config` keyword on `cloud_pmap`, `Fatou.Session` and `attach`: the AWS.jl config for every AWS call. Default `nothing` keeps using `global_aws_config(region=...)`.
 - Unit tests run `run!`, `collect!` and `worker.jl` against an in-memory S3/ECS/ECR/EC2 (`test/mock_aws.jl`).
+
+## [0.2.0] — 2026-06-07
+
+`Project.toml` still said 0.1.0 when this was tagged, so manifests written by
+0.2.0 record `library_version` 0.1.0 (#41). Entries are from the release notes.
+
+### Added
+
+- `cloud_pmap(f, items; on_error = e -> missing)`: tolerant mode, following stdlib `pmap`.
+- CI integration tests against substrate and real AWS.
+
+### Fixed
+
+- The task definition is registered with CloudWatch logging and Graviton (arm64) support.
+- Substrate integration: `SubstrateAWSConfig` for the AWS.jl endpoint override.
+- `test/Project.toml` has the correct stdlib UUIDs; tests run with `Pkg.test()`.
 
 ## [0.1.0] — 2026-04-08
 
@@ -97,4 +114,5 @@ sessions/{session_id}/tasks/{task_id}.error
 ```
 
 [Unreleased]: https://github.com/scttfrdmn/Fatou.jl/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/scttfrdmn/Fatou.jl/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/scttfrdmn/Fatou.jl/releases/tag/v0.1.0

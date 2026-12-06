@@ -258,6 +258,7 @@
         @test [m[:status] for m in writes] == ["initializing", "running", "complete"]
         final = last(writes)
         @test final[:env_hash] == "abc123"
+        @test final[:library_version] == string(Fatou.LIBRARY_VERSION)
         @test final[:tasks_complete] == 3 && final[:tasks_failed] == 0 && final[:workers_active] == 0
         @test final[:elapsed_seconds] >= 0 && final[:cost_actual] >= 0
         @test haskey(final, :created_at) && haskey(final, :updated_at)
