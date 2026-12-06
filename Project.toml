@@ -1,7 +1,7 @@
 name = "Fatou"
 uuid = "dc3ed77b-123f-4844-9d7b-e9427d438954"
 authors = ["Scott Friedman"]
-version = "0.1.0"
+version = "0.2.0"
 
 [deps]
 AWS = "fbe9abb3-538b-5e4e-ba9e-bc94f4f92ebc"
