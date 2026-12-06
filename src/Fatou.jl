@@ -166,6 +166,7 @@ function cloud_pmap(
         timeout   = timeout,
         arch      = arch,
         aws_config = aws_config,
+        env_hash  = capture_environment()[2],
     )
 
     run!(session, collect(items), f, image_uri; on_error=on_error)
