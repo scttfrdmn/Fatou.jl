@@ -1,0 +1,38 @@
+site_name: fatou
+site_description: Fatou.jl runs Julia pmap() on ECS Fargate workers on AWS via burst-core
+site_url: https://burst-core.dev/fatou/
+repo_url: https://github.com/scttfrdmn/Fatou.jl
+repo_name: scttfrdmn/Fatou.jl
+
+theme:
+  name: material
+  font:
+    text: Atkinson Hyperlegible
+    code: Atkinson Hyperlegible Mono
+  palette:
+    scheme: default
+    primary: indigo
+  features:
+    - content.code.copy
+    - navigation.sections
+
+nav:
+  - Home: index.md
+  - Installation: installation.md
+  - Quickstart: quickstart.md
+  - Worker mode: worker-mode.md
+  - Detached sessions: detached-sessions.md
+  - API reference: api.md
+  - Architecture: architecture.md
+
+markdown_extensions:
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - admonition
+  - tables
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
