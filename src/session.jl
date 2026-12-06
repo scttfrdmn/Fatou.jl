@@ -32,14 +32,16 @@ function task_id(index::Int) :: String
 end
 
 function chunk_items(items::AbstractVector, n::Int) :: Vector{Vector}
-    isempty(items) && return Vector{Vector}()
+    # As ARCHITECTURE.md and aji: min(n, length) chunks of length ÷ chunks
+    # items each, the last chunk absorbing the remainder.
+    (isempty(items) || n <= 0) && return Vector{Vector}()
     n_chunks = min(n, length(items))
-    chunk_size = ceil(Int, length(items) / n_chunks)
-    chunks = Vector{Vector}()
-    i = 1
-    while i <= length(items)
-        push!(chunks, collect(items[i:min(i + chunk_size - 1, length(items))]))
-        i += chunk_size
+    size = length(items) ÷ n_chunks
+    chunks = Vector{Vector}(undef, n_chunks)
+    for k in 1:n_chunks
+        first_i = firstindex(items) + (k - 1) * size
+        last_i = k == n_chunks ? lastindex(items) : first_i + size - 1
+        chunks[k] = collect(items[first_i:last_i])
     end
     chunks
 end
@@ -152,12 +154,12 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
 
     chunks = chunk_items(items, actual_workers)
     chunk_count = length(chunks)
-    avg_chunk = length(items) / chunk_count
+    avg_chunk = length(items) ÷ chunk_count
 
     print_start(actual_workers)
     print_cost_estimate(rate)
     print_processing(length(items), actual_workers)
-    print_chunks(chunk_count, Float64(avg_chunk))
+    print_chunks(chunk_count, avg_chunk)
 
     if session.cost_alert !== nothing && rate > session.cost_alert
         print_cost_alert(session.cost_alert)
@@ -200,6 +202,7 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
     end
 
     # Launch workers; _launch_workers! stops what it started if a launch fails.
+    print_submitting()
     task_def_arn, task_arns = try
         _launch_workers!(session, aws_config, session_id, image_uri, chunk_count)
     catch
@@ -229,7 +232,7 @@ function run!(session::Session, items::Vector, fn::Function, image_uri::String;
     outcomes = _download_chunks(aws_config, bucket, session_id, statuses, length.(chunks))
 
     elapsed = time() - start_time
-    print_completed("$(round(elapsed, digits=1))s")
+    print_completed(format_duration(elapsed))
     actual_cost = estimate_cost(session.cpu, session.memory_gb, actual_workers, elapsed / 3600)
     print_actual_cost(actual_cost)
 
@@ -581,7 +584,7 @@ function _poll_until_done!(session::Session, aws_config, bucket::String, session
         statuses = _read_statuses(aws_config, bucket, session_id, chunk_count)
         finished = count(st -> st == "done" || st == "failed", statuses)
         elapsed = time() - start_time
-        print_progress(finished, chunk_count, "$(round(elapsed, digits=1))s")
+        print_progress(finished, chunk_count, format_duration(elapsed))
 
         finished >= chunk_count && return statuses
 

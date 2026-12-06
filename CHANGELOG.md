@@ -20,6 +20,8 @@ All notable changes to Fatou.jl are documented here.
 - The checks that need no AWS call run first. `cloud_pmap` on empty input returns `[]` without reading the config or calling AWS. `max_cost`, and `workers`, `cpu` or `memory` below 1 (now an `ArgumentError`), are checked before the worker image is looked up or built. A vCPU quota too small for one worker raises `BurstQuotaError` instead of `InexactError` (#36).
 - The defaults in `~/.burst/config.json` apply: `cloud_pmap`'s `workers`, `cpu`, `memory`, `backend`, `spot`, `max_cost` and `cost_alert` default to `default_workers`, `default_cpu`, `default_memory_gb`, `backend`, `spot`, `max_cost_per_job` and `cost_alert_threshold` (0 = no limit). A keyword you pass overrides them. `max_cost` and `cost_alert` accept any real number (#37).
 - `spot=true` runs tasks on Fargate Spot: `RunTask` gets the `FARGATE_SPOT` capacity provider strategy instead of `launchType`, as aji does (#38).
+- Chunking follows ARCHITECTURE.md and aji: `min(workers, n)` chunks of `n ÷ chunks` items, with the remainder in the last chunk. Before, slices of `ceil(n / workers)` items gave 10 items on 6 workers only 5 chunks, so `chunk_count` disagreed with `workers_actual` (#46).
+- Console output matches the contract's lines exactly, with aji's formats. Dollars have two decimals (they had up to four). There are no singular forms ("1 workers", as aji prints). The average chunk size is an integer. The `🚀 Submitting tasks...` line was missing and is now printed. Durations print as `15.3s` / `2m 4.5s` (#46).
 
 ### Changed
 
