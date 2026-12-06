@@ -2,6 +2,20 @@
 
 All notable changes to Fatou.jl are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- `cloud_pmap` returns its results. `run!` deleted the task files before downloading the results, so a fully successful run returned `[]`; it now downloads first and deletes after, also when a chunk fails. A `done` chunk whose result is missing or unreadable fails its items instead of disappearing (#23).
+- The worker runs tasks: `worker.jl` imports `Serialization` (every task uses it) and calls the decoded function with `Base.invokelatest`. It reads its `BURST_*` variables in `main()`, which only runs when the file is the program (#24).
+- ECS tasks start: the task definition is registered with AWS.jl's `register_task_definition(containerDefinitions, family, params)`, `RunTask` gets the task definition ARN, and Fargate tasks get the default VPC's default subnets (as aji does; needs `ec2:DescribeVpcs` and `ec2:DescribeSubnets`). A missing default VPC raises `BurstSetupError`; a `RunTask` failure raises `BurstError` (#25).
+- `BurstPartialError` and `on_error` work per item: `results` and `errors` have one entry per input item, a failed chunk gives each of its items its error, `on_error` is called once per failed item, and the counts are items, derived from `errors` (so a `nothing` result counts as a success). Applies to `collect!` too (#26).
+
+### Added
+
+- `aws_config` keyword on `cloud_pmap`, `Fatou.Session` and `attach`: the AWS.jl config for every AWS call. Default `nothing` keeps using `global_aws_config(region=...)`.
+- Unit tests run `run!`, `collect!` and `worker.jl` against an in-memory S3/ECS/ECR/EC2 (`test/mock_aws.jl`).
+
 ## [0.1.0] — 2026-04-08
 
 Initial release of Fatou.jl — the Julia member of the burst cloud-bursting library family.
@@ -68,4 +82,5 @@ sessions/{session_id}/tasks/{task_id}.status
 sessions/{session_id}/tasks/{task_id}.error
 ```
 
+[Unreleased]: https://github.com/scttfrdmn/Fatou.jl/compare/v0.2.0...HEAD
 [0.1.0]: https://github.com/scttfrdmn/Fatou.jl/releases/tag/v0.1.0

@@ -48,6 +48,7 @@ using ProgressMeter
 @service S3  use_response_type = true
 @service ECS use_response_type = true
 @service ECR use_response_type = true
+@service EC2 use_response_type = true
 
 include("errors.jl")
 include("config.jl")
@@ -91,7 +92,7 @@ const VERSION = "0.1.0"
 
 """
     cloud_pmap(f, items; workers, cpu, memory, backend, spot,
-               max_cost, cost_alert, timeout, region, arch, on_error) -> Vector
+               max_cost, cost_alert, timeout, region, arch, on_error, aws_config) -> Vector
 
 Cloud-burst `f` over `items` using AWS ECS Fargate workers.
 Drop-in replacement for `pmap(f, items)`.
@@ -111,7 +112,10 @@ Drop-in replacement for `pmap(f, items)`.
 - `arch="amd64"`: CPU architecture (`"amd64"` or `"arm64"` for Graviton)
 - `on_error=nothing`: handler called with the exception for each failed item; its
   return value is used as that item's result. When set, `BurstPartialError` is
-  never thrown. Matches the convention of Julia's stdlib `pmap`.
+  never thrown. Matches the convention of Julia's stdlib `pmap`. A chunk fails as a
+  whole, so each of its items gets the chunk's error.
+- `aws_config=nothing`: AWS.jl config for every AWS call; `nothing` uses
+  `global_aws_config(region=...)`
 
 # Example
 ```julia
@@ -136,13 +140,14 @@ function cloud_pmap(
     region::Union{String, Nothing} = nothing,
     arch::String = "amd64",
     on_error = nothing,
+    aws_config = nothing,
 ) :: Vector
     cfg = load_config()
     if region !== nothing
         cfg = Config(cfg; region=region)
     end
 
-    image_uri = ensure_image(cfg)
+    image_uri = ensure_image(cfg; aws_config=aws_config)
 
     session = Session(
         cfg       = cfg,
@@ -155,6 +160,7 @@ function cloud_pmap(
         cost_alert = cost_alert,
         timeout   = timeout,
         arch      = arch,
+        aws_config = aws_config,
     )
 
     run!(session, collect(items), f, image_uri; on_error=on_error)

@@ -153,8 +153,9 @@ catch e
     if e isa BurstCostLimitError
         println("Too expensive: estimated \$$(e.estimated_cost)")
     elseif e isa BurstPartialError
-        println("$(e.failed_count) of $(e.failed_count+e.success_count) tasks failed")
-        good = filter(!isnothing, e.results)
+        # results and errors have one entry per item, in input order
+        println("$(e.failed_count) of $(e.failed_count+e.success_count) items failed")
+        good = [r for (r, err) in zip(e.results, e.errors) if err === nothing]
     elseif e isa BurstTimeoutError
         println("Timed out after $(e.timeout_seconds)s")
     end
@@ -174,7 +175,7 @@ BURST_INTEGRATION_TEST=1 julia --project test/runtests.jl
 ## Requirements
 
 - Julia 1.10+
-- AWS credentials with ECS, ECR, S3, and IAM permissions
+- AWS credentials with ECS, ECR, S3, and IAM permissions, plus `ec2:DescribeVpcs` and `ec2:DescribeSubnets` (tasks run in the default VPC's default subnets)
 - `burst-core` CLI installed (for `setup`, image build, and substrate)
 
 ## License

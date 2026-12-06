@@ -108,33 +108,29 @@
             @test :on_error in kwnames
         end
 
-        @testset "_poll_until_done! tolerant mode returns results instead of throwing" begin
-            # Simulate what _poll_until_done! does in tolerant mode directly:
-            # build the results/errors vectors as it would, then apply on_error
-            chunk_count = 3
-            results = Vector{Any}(nothing, chunk_count)
-            errors  = Vector{Any}(nothing, chunk_count)
+        @testset "_assemble: on_error replaces each item of a failed chunk" begin
+            # chunk 0 succeeded with 2 items, chunk 1 (2 items) failed, chunk 2 succeeded
+            outcomes = Any[[10, 20], BurstError("boom"), [30]]
+            sizes = [2, 2, 1]
+            seen = Any[]
+            flat = Fatou._assemble(outcomes, sizes; on_error = e -> (push!(seen, e); missing))
+            @test isequal(flat, [10, 20, missing, missing, 30])
+            @test length(seen) == 2
+            @test all(e -> e isa ErrorException && e.msg == "boom", seen)
 
-            # chunk 0: succeeded
-            results[1] = [10, 20]
-            # chunk 1: failed
-            errors[2]  = BurstError("boom")
-            # chunk 2: succeeded
-            results[3] = [30]
-
-            on_error = e -> missing
-
-            for i in 1:chunk_count
-                if errors[i] !== nothing
-                    results[i] = [on_error(ErrorException(errors[i].message))]
-                end
+            err = try
+                Fatou._assemble(outcomes, sizes)
+                nothing
+            catch e
+                e
             end
+            @test err isa BurstPartialError
+            @test isequal(err.results, [10, 20, nothing, nothing, 30])
+            @test err.failed_count == 2
+            @test err.success_count == 3
 
-            @test results[1] == [10, 20]
-            @test isequal(results[2], [missing])
-            @test results[3] == [30]
-            flat = vcat(results...)
-            @test isequal(flat, [10, 20, missing, 30])
+            @test Fatou._assemble(Any[[1, 2], [3]], [2, 1]) == [1, 2, 3]
+            @test Fatou._assemble(Any[[1, 2], [3]], [2, 1]) isa Vector{Int}
         end
 
         @testset "without on_error, BurstPartialError is still thrown from run!" begin

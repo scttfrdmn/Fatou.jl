@@ -7,16 +7,17 @@ struct BurstError <: Exception
 end
 
 struct BurstPartialError <: Exception
-    results::Vector          # Union{T, Nothing} per item
-    errors::Vector           # Union{Exception, Nothing} per item
+    results::Vector          # one entry per item: the result, or nothing if it failed
+    errors::Vector           # one entry per item: a BurstError, or nothing if it succeeded
     failed_count::Int
     success_count::Int
 end
 
+# Counts come from `errors`: a successful item whose result is `nothing` is
+# still a success.
 function BurstPartialError(results::Vector, errors::Vector)
-    failed  = sum(1 for e in errors  if e !== nothing; init=0)
-    success = sum(1 for r in results if r !== nothing; init=0)
-    BurstPartialError(results, errors, failed, success)
+    failed = count(!isnothing, errors)
+    BurstPartialError(results, errors, failed, length(errors) - failed)
 end
 
 struct BurstQuotaError <: Exception
@@ -53,7 +54,7 @@ function Base.showerror(io::IO, e::BurstError)
 end
 
 function Base.showerror(io::IO, e::BurstPartialError)
-    print(io, "BurstPartialError: $(e.failed_count) of $(e.failed_count + e.success_count) tasks failed")
+    print(io, "BurstPartialError: $(e.failed_count) of $(e.failed_count + e.success_count) items failed")
 end
 
 function Base.showerror(io::IO, e::BurstQuotaError)
