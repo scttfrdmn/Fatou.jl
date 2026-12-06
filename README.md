@@ -117,7 +117,7 @@ println("Session ID: $(session.session_id)")  # save this
 ds = attach("jl-20260408-3f8a1b2c")
 status(ds)    # check progress
 results = collect!(ds, timeout=600)
-cleanup!(ds)  # delete S3 task files
+cleanup!(ds)  # stop its ECS tasks, deregister its task definition, delete every S3 object
 ```
 
 ## Session Lifecycle
@@ -125,12 +125,19 @@ cleanup!(ds)  # delete S3 task files
 ```
 1. Cost estimate check (before any AWS calls)
 2. Quota check (reduce workers if Fargate vCPU limit would be exceeded)
-3. Write manifest.json to S3
+3. Write manifest.json to S3 (status "initializing")
 4. Upload serialized task files to S3
-5. Launch ECS Fargate tasks (one per chunk)
-6. Poll S3 for .status files every 2 seconds
-7. Download results, cleanup task files, return ordered results
+5. Register a task definition and launch ECS Fargate tasks (one per chunk, startedBy = session ID);
+   manifest status "running"
+6. Poll S3 for .status files every 2 seconds; a task that ECS reports STOPPED without
+   a status fails its chunk with ECS's stopped reason
+7. Download results, delete task files, deregister the task definition, write the final
+   manifest ("complete", "partial" or "failed", with counts and cost), return ordered results
 ```
+
+If launching or polling fails (other than by `timeout`), the session's tasks are
+stopped and its task definition deregistered. A `timeout` leaves them running for
+`attach`/`collect!`; `cleanup!` stops them.
 
 ## Cost Estimation
 
@@ -175,7 +182,7 @@ BURST_INTEGRATION_TEST=1 julia --project test/runtests.jl
 ## Requirements
 
 - Julia 1.10+
-- AWS credentials with ECS, ECR, S3, and IAM permissions, plus `ec2:DescribeVpcs` and `ec2:DescribeSubnets` (tasks run in the default VPC's default subnets)
+- AWS credentials with ECS, ECR, S3, and IAM permissions, plus `ec2:DescribeVpcs` and `ec2:DescribeSubnets` (tasks run in the default VPC's default subnets). The ECS calls are `RegisterTaskDefinition`, `DeregisterTaskDefinition`, `RunTask`, `DescribeTasks` (without it a dead worker is only noticed by `timeout`), `StopTask`, and for `cleanup!` `ListTasks` and `ListTaskDefinitions`
 - `burst-core` CLI installed (for `setup`, image build, and substrate), and Docker or Podman for the image build
 - An active project with a `Manifest.toml` and no packages tracked by local path (`Pkg.develop`): the worker image installs that project
 

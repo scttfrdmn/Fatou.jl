@@ -235,4 +235,155 @@
         @test quietly(() -> collect!(ds)) == [1, 2, 3, 4, 5]
     end
 
+    # ── Session lifecycle: manifest, task definitions, ECS liveness ──────────
+
+    session_id_of(mock) = only(unique(c[3]["startedBy"] for c in calls(mock, "ecs", "RunTask")))
+    manifest_writes(mock) = [JSON3.read(m) for m in
+                             s3_writes(mock, bucket, "sessions/$(session_id_of(mock))/manifest.json")]
+
+    function run_session(items, fn; workers=3, timeout=30, mock)
+        session = Session(cfg=mock_session_config(), workers=workers, timeout=timeout,
+                          aws_config=mock_config(mock), env_hash="abc123")
+        try
+            quietly(() -> run!(session, items, fn, "img:tag"))
+        catch e
+            e
+        end
+    end
+
+    @testset "manifest goes initializing → running → complete with counts and cost" begin
+        mock = MockAWS(on_run_task=simulated_worker())
+        @test run_session(collect(1:6), x -> x^2; mock=mock) == (1:6) .^ 2
+        writes = manifest_writes(mock)
+        @test [m[:status] for m in writes] == ["initializing", "running", "complete"]
+        final = last(writes)
+        @test final[:env_hash] == "abc123"
+        @test final[:tasks_complete] == 3 && final[:tasks_failed] == 0 && final[:workers_active] == 0
+        @test final[:elapsed_seconds] >= 0 && final[:cost_actual] >= 0
+        @test haskey(final, :created_at) && haskey(final, :updated_at)
+        @test writes[2][:workers_active] == 3
+        # Fatou.status reads the final manifest.
+        st = Fatou.status(attach(session_id_of(mock); cfg=mock_session_config(), aws_config=mock_config(mock)))
+        @test st.status == "complete" && st.tasks_complete == 3
+    end
+
+    @testset "manifest ends partial or failed when chunks fail" begin
+        mock = MockAWS(on_run_task=simulated_worker(fail=[1]))
+        @test run_session(collect(1:6), identity; mock=mock) isa BurstPartialError
+        final = last(manifest_writes(mock))
+        @test final[:status] == "partial" && final[:tasks_complete] == 2 && final[:tasks_failed] == 1
+
+        mock = MockAWS(on_run_task=simulated_worker(fail=[0, 1]))
+        @test run_session(collect(1:4), identity; workers=2, mock=mock) isa BurstPartialError
+        @test last(manifest_writes(mock))[:status] == "failed"
+    end
+
+    @testset "tasks are started by the session; its task definition is deregistered" begin
+        mock = MockAWS(on_run_task=simulated_worker())
+        run_session(collect(1:3), identity; mock=mock)
+        sid = session_id_of(mock)
+        @test all(c[3]["startedBy"] == sid for c in calls(mock, "ecs", "RunTask"))
+        arn = only(keys(mock.task_definitions))
+        @test only(calls(mock, "ecs", "DeregisterTaskDefinition"))[3]["taskDefinition"] == arn
+        @test mock.task_definitions[arn] == "INACTIVE"
+    end
+
+    @testset "RunTask failure mid-launch stops the started tasks and deregisters" begin
+        worker = simulated_worker()
+        mock = MockAWS(on_run_task=(m, p) -> container_env(p)["BURST_TASK_ID"] == "task-0002" ?
+                                             "RESOURCE:CPU" : worker(m, p))
+        err = run_session(collect(1:4), identity; workers=4, mock=mock)
+        @test err isa BurstError && occursin("task-0002", err.message)
+        started = collect(keys(mock.task_status))
+        @test length(started) == 2
+        @test sort([c[3]["task"] for c in calls(mock, "ecs", "StopTask")]) == sort(started)
+        @test all(==("INACTIVE"), values(mock.task_definitions))
+        @test last(manifest_writes(mock))[:status] == "failed"
+    end
+
+    @testset "a task that stops without a status fails its chunk with ECS's reason" begin
+        worker = simulated_worker()
+        mock = MockAWS(on_run_task=(m, p) -> container_env(p)["BURST_TASK_ID"] == "task-0001" ?
+                                             (:stopped, "Essential container in task exited") : worker(m, p))
+        t0 = time()
+        err = run_session(collect(1:6), x -> 10x; mock=mock)
+        @test time() - t0 < 20   # failed by the liveness check, not the 30 s timeout
+        @test err isa BurstPartialError
+        @test isequal(err.results, [10, 20, nothing, nothing, 50, 60])
+        msg = err.errors[3].message
+        @test occursin("ECS task stopped: Essential container in task exited", msg)
+        @test !isempty(calls(mock, "ecs", "DescribeTasks"))
+        @test last(manifest_writes(mock))[:status] == "partial"
+    end
+
+    @testset "stopped reason: container reason and exit code first, as aji words it" begin
+        @test Fatou._stopped_reason(Dict("stoppedReason" => "Essential container in task exited",
+            "containers" => [Dict("reason" => "OutOfMemoryError: Container killed due to memory usage",
+                                  "exitCode" => 137)])) ==
+              "ECS task stopped: OutOfMemoryError: Container killed due to memory usage (exit 137)"
+        @test Fatou._stopped_reason(Dict("stoppedReason" => "", "stopCode" => "SpotInterruption",
+                                         "containers" => [])) == "ECS task stopped: SpotInterruption"
+        @test Fatou._stopped_reason(Dict()) == "ECS task stopped: no reason reported"
+    end
+
+    @testset "a task ECS has no record of yet is not failed" begin
+        statuses = ["pending"]
+        mock = MockAWS()
+        @test Fatou._fail_stopped_tasks!(mock_config(mock), "burst-cluster", bucket, "jl-x",
+                                         statuses, ["arn:aws:ecs:us-east-1:123456789012:task/c/gone"]) == 0
+        @test statuses == ["pending"]
+    end
+
+    @testset "a worker that wrote done just before its task stopped is not failed" begin
+        mock = MockAWS(on_run_task=(m, p) -> begin
+            simulated_worker()(m, p)
+            (:stopped, "Essential container in task exited")
+        end)
+        @test run_session(collect(1:3), identity; mock=mock) == [1, 2, 3]
+    end
+
+    @testset "no ecs:DescribeTasks: warn once, keep polling, timeout status has counts" begin
+        worker = simulated_worker()
+        mock = MockAWS(describe_tasks_error="AccessDeniedException",
+                       on_run_task=(m, p) -> container_env(p)["BURST_TASK_ID"] == "task-0002" ?
+                                             nothing : worker(m, p))
+        session = Session(cfg=mock_session_config(), workers=3, timeout=3, aws_config=mock_config(mock))
+        logger = Test.TestLogger()
+        err = Base.CoreLogging.with_logger(logger) do
+            try
+                redirect_stdout(() -> run!(session, collect(1:3), identity, "img:tag"), devnull)
+                nothing
+            catch e
+                e
+            end
+        end
+        @test err isa BurstTimeoutError
+        @test count(r -> r.level == Base.CoreLogging.Warn && occursin("ecs:DescribeTasks", r.message),
+                    logger.logs) == 1
+        @test length(calls(mock, "ecs", "DescribeTasks")) == 1
+        @test err.status.tasks_complete == 2 && err.status.tasks_failed == 0 && err.status.workers_active == 1
+        # A timeout leaves the tasks running for attach/collect!.
+        @test isempty(calls(mock, "ecs", "StopTask"))
+        @test last(manifest_writes(mock))[:status] == "running"
+    end
+
+    @testset "cleanup!(ds) stops tasks, deregisters and deletes every object" begin
+        mock = MockAWS()   # tasks keep running and never write a status
+        err = run_session(collect(1:4), identity; workers=2, timeout=0, mock=mock)
+        @test err isa BurstTimeoutError
+        sid = session_id_of(mock)
+        @test length(s3_keys(mock, bucket)) == 3   # manifest + 2 .task
+        put_s3_object!(mock, bucket, "sessions/other/manifest.json", "{}")
+
+        quietly(() -> cleanup!(attach(sid; cfg=mock_session_config(), aws_config=mock_config(mock))))
+        @test s3_keys(mock, bucket) == ["sessions/other/manifest.json"]
+        @test all(==("STOPPED"), values(mock.task_status))
+        @test all(==("INACTIVE"), values(mock.task_definitions))
+
+        # One object left (ListObjectsV2 then parses <Contents> as a dict, not a list).
+        put_s3_object!(mock, bucket, "sessions/$sid/manifest.json", "{}")
+        quietly(() -> cleanup!(attach(sid; cfg=mock_session_config(), aws_config=mock_config(mock))))
+        @test s3_keys(mock, bucket) == ["sessions/other/manifest.json"]
+    end
+
 end
